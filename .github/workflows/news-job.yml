@@ -1,0 +1,286 @@
+# News job every 3 hours -> the news Hosting site (ADR-011 Amendment 1, DEC-072, DEC-156).
+# Deployed as .github/workflows/news-job.yml in the PUBLIC runner repo gbytelabs/news-runner
+# (working name: change it here, in news-tick.yml's header and in runbook news-job.md §2 PUB=),
+# which holds the code and the public filter lists only (runbook §1). Source of truth:
+# scripts/news_job/workflow/news-job.yml in the app repo; edit there first.
+#
+# Private data (DEC-156) stays in NEWS_DATA_REPO below and is read and written at run time over
+# SSH with its deploy key: the policy (scripts/news_policy/{policy.md,categories.json,
+# eval_set.json} on its main), the state branch (ledger, blocked reasons, meter, queue) and the
+# `reports` branch (dry, eval and audit results with their whole report). This repo's logs are
+# public: the job runs with --public-log (no spend, model reason or verdicts by category on
+# stdout); nothing is written to the job summary or to an artifact.
+#
+# Secrets:   ANTHROPIC_API_KEY
+#            NEWS_DATA_DEPLOY_KEY (private half of a deploy key with write access on NEWS_DATA_REPO)
+#            NEWS_REPORTS_TOKEN (fine-grained token, NEWS_DATA_REPO only, Issues read and write)
+# Variables: NEWS_AI, the one switch (DEC-080): on = the scheduled run uses the model and the
+#              weekly audit skips; anything else = terms only and the weekly audit runs.
+#              Off: gh variable set NEWS_AI --body off -R gbytelabs/news-runner (on: --body on),
+#              or Settings > Secrets and variables > Actions > Variables > NEWS_AI.
+#              The next run reads it; "Run workflow" applies it at once.
+#            NEWS_AI_USD_CAP (month-to-date $ cap; unset = 20, none = no cap, 0 = no model)
+#            NEWS_AI_MODEL (optional; default claude-haiku-5-5)
+#            NEWS_AI_ESCALATE_MODEL (optional; set = second tier, runbook news-job.md §3)
+#            NEWS_AI_ESCALATE_EVERY_H (optional; tier 2 every N hours, 1-24, default 1)
+#            ANTHROPIC_WORKSPACE_ID (optional; only for a key not scoped to a workspace)
+#            NEWS_HOSTING_SITE (the separate Hosting site id, never the default site)
+#            GCP_WIF_PROVIDER, GCP_SERVICE_ACCOUNT (Workload Identity Federation)
+#            NEWS_AUDIT_WEEKLY (optional; off = the weekly audit skips even with NEWS_AI off)
+# User reports (T-616): `run` reads the app's news_report events from the GA4 BigQuery export
+#   with the service account's access token (roles/bigquery.jobUser on the project,
+#   roles/bigquery.dataViewer on analytics_519295361) and keeps the "News reports digest"
+#   issue of NEWS_DATA_REPO with NEWS_REPORTS_TOKEN. Either failing is one log line;
+#   publishing goes on.
+name: News job
+
+on:
+  # GitHub delivers schedule events late or not at all (T-623: none here 08:07-15:55 UTC 3 Dec;
+  # metal-prices' 7 daily slots fire about once a day, hours late). news-tick.yml dispatches
+  # `run` at :47 when no run started in the last 40 minutes.
+  # Every 3 hours (UTC 00, 03, ..., 21 at :17) since T-880, 14 Dec; news_job.RUN_EVERY_H
+  # follows this cron.
+  schedule:
+    - cron: "17 */3 * * *"
+    - cron: "41 5 * * 1"  # weekly audit, Monday 05:41 UTC; news_job.py --scheduled skips it while NEWS_AI=on
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run = publish; dry = judge the feeds, publish nothing; eval = the gate on eval_set.json; audit = the model judges the logged headlines (DEC-075)"
+        type: choice
+        options: [run, dry, eval, audit]
+        default: run
+      feeds:
+        description: "dry only: comma-separated feed ids (empty = every row)"
+        type: string
+        default: ""
+      ai:
+        description: "dry only: call the model (off = fetch and filter only)"
+        type: boolean
+        default: true
+      tier2:
+        description: "run only: tier 2 judges its queue now, whatever the hour"
+        type: boolean
+        default: false
+      since:
+        description: "audit only: headlines first seen from this UTC date, YYYY-MM-DD (empty = since the last audit)"
+        type: string
+        default: ""
+      batch:
+        description: "audit only: the Batch API at half price (off = the Messages API, full price)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: news-job
+  cancel-in-progress: false
+
+env:
+  FIREBASE_PROJECT: qibla-compass-and-prayer-times
+  NEWS_DATA_REPO: gbytelabs/news-job  # the private data repo (DEC-156)
+
+jobs:
+  news:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # An audit polls its batch up to 30 minutes (news_job.AUDIT_WAIT_MIN); an eval judges the
+    # whole eval set and outlived 10 minutes (3 Dec, cancelled right after GATE PASSED). A run
+    # stops calling the model 420 s after it starts (news_job.RUN_MODEL_SECONDS, T-621); 15
+    # minutes leave room for the publisher dates, BigQuery, deploy and the state push.
+    timeout-minutes: ${{ (inputs.mode == 'audit' || inputs.mode == 'eval' || github.event.schedule == '41 5 * * 1') && 45 || 15 }}
+    env:
+      MODE: ${{ inputs.mode || (github.event.schedule == '41 5 * * 1' && 'audit') || 'run' }}
+    permissions:
+      contents: read    # this repo's code
+      id-token: write   # Workload Identity Federation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+
+      # Every git call to NEWS_DATA_REPO below goes over SSH with its deploy key (that repo
+      # only). GitHub's ed25519 host key is pinned (api.github.com/meta `ssh_keys`, 14 Dec).
+      - name: Key of the data repo
+        env:
+          KEY: ${{ secrets.NEWS_DATA_DEPLOY_KEY }}
+        run: |
+          set -eo pipefail
+          if [ -z "$KEY" ]; then
+            echo "::error::NEWS_DATA_DEPLOY_KEY is not set: nothing published, nothing saved."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/data_key"
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            > "$RUNNER_TEMP/known_hosts"
+          {
+            echo "GIT_SSH_COMMAND=ssh -i $RUNNER_TEMP/data_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o HostKeyAlgorithms=ssh-ed25519"
+            echo "NEWS_DATA_URL=git@github.com:$NEWS_DATA_REPO.git"
+          } >> "$GITHUB_ENV"
+
+      # The policy is private: read from the data repo's main into the runner's temp folder,
+      # never into this repo's tree. Unreadable = red: nothing published, nothing saved.
+      - name: Read the policy
+        run: |
+          set -eo pipefail
+          data="$RUNNER_TEMP/data"
+          git init -q "$data"
+          git -C "$data" fetch -q --depth=1 "$NEWS_DATA_URL" main
+          mkdir -p "$RUNNER_TEMP/policy"
+          git -C "$data" archive FETCH_HEAD scripts/news_policy/policy.md \
+            scripts/news_policy/categories.json scripts/news_policy/eval_set.json \
+            | tar -x --strip-components=2 -C "$RUNNER_TEMP/policy"
+
+      # Only a remote that answers "no such branch" (ls-remote exit 2) is a first run. Any
+      # other failure (network, auth, 5xx) stops the run here, red: nothing is published and
+      # the save below never pushes an empty state over the real one (T-671). The next run
+      # tries again.
+      - name: Restore the state branch
+        run: |
+          set -eo pipefail
+          mkdir -p state
+          found=0
+          git ls-remote --exit-code "$NEWS_DATA_URL" refs/heads/state > /dev/null || found=$?
+          if [ "$found" -eq 2 ]; then
+            echo "No state branch yet: first run."
+          elif [ "$found" -ne 0 ] || ! git fetch -q --depth=1 "$NEWS_DATA_URL" state; then
+            echo "::error::The state branch could not be read: nothing published, nothing saved."
+            exit 1
+          else
+            git archive FETCH_HEAD | tar -x -C state
+          fi
+
+      # Before the job: it reads the reports from BigQuery with the access token, and the
+      # deploy uses the credential file. A failure here does not stop the job; the deploy
+      # then fails and the run is red.
+      - name: Google identity (keyless)
+        id: gcp
+        if: env.MODE == 'run'
+        continue-on-error: true
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      # Exit 0 green, 3 written but red, 1 nothing written (the site keeps its last deploy).
+      - name: Run the job
+        id: job
+        env:
+          FEEDS: ${{ inputs.feeds }}
+          AI: ${{ inputs.ai }}
+          TIER2: ${{ inputs.tier2 }}
+          SINCE: ${{ inputs.since }}
+          BATCH: ${{ inputs.batch }}
+          EVENT: ${{ github.event_name }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NEWS_AI: ${{ vars.NEWS_AI }}
+          NEWS_AUDIT_WEEKLY: ${{ vars.NEWS_AUDIT_WEEKLY }}
+          NEWS_AI_USD_CAP: ${{ vars.NEWS_AI_USD_CAP }}
+          NEWS_AI_MODEL: ${{ vars.NEWS_AI_MODEL }}
+          NEWS_AI_ESCALATE_MODEL: ${{ vars.NEWS_AI_ESCALATE_MODEL }}
+          NEWS_AI_ESCALATE_EVERY_H: ${{ vars.NEWS_AI_ESCALATE_EVERY_H }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+          NEWS_REPORTS_TOKEN: ${{ secrets.NEWS_REPORTS_TOKEN }}
+        run: |
+          set +e
+          extra=()
+          if [ "$MODE" = dry ]; then
+            [ -n "$FEEDS" ] && extra+=(--feeds "$FEEDS")
+            [ "$AI" = false ] && extra+=(--no-ai)
+          fi
+          [ "$MODE" = run ] && [ "$TIER2" = true ] && extra+=(--force-tier2)
+          if [ "$MODE" = audit ]; then
+            [ -n "$SINCE" ] && extra+=(--since "$SINCE")
+            [ "$BATCH" = false ] && extra+=(--no-batch)
+            [ "$EVENT" = schedule ] && extra+=(--scheduled)
+          fi
+          uv run --frozen --project scripts/news_job scripts/news_job/news_job.py "$MODE" \
+            --state state --out public --results results --policy "$RUNNER_TEMP/policy" \
+            --public-log "${extra[@]}"
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+
+      # dry, eval and audit: their results (verdicts, reasons, spend) and the whole report go
+      # to the data repo's `reports` branch, one commit a run holding that run's files only
+      # (the branch's history keeps them all; never force-pushed). A skipped weekly audit
+      # writes none.
+      - name: Keep the results in the data repo
+        if: always() && env.MODE != 'run' && (steps.job.outputs.code == '0' || steps.job.outputs.code == '3')
+        run: |
+          set -eo pipefail
+          if [ ! -d results ] || [ -z "$(ls -A results)" ]; then
+            echo "No result files."
+            exit 0
+          fi
+          export GIT_INDEX_FILE="$RUNNER_TEMP/reports.index"
+          g() { git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$GITHUB_WORKSPACE/results" "$@"; }
+          parent=()
+          found=0
+          g ls-remote --exit-code "$NEWS_DATA_URL" refs/heads/reports > /dev/null || found=$?
+          if [ "$found" -eq 0 ]; then
+            g fetch -q --depth=1 "$NEWS_DATA_URL" reports
+            parent=(-p FETCH_HEAD)
+          elif [ "$found" -ne 2 ]; then
+            echo "::error::The reports branch could not be read: the results are not kept."
+            exit 1
+          fi
+          cd results
+          g add -A .
+          tree=$(g write-tree)
+          commit=$(GIT_AUTHOR_NAME="github-actions[bot]" \
+            GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" \
+            GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            g commit-tree "$tree" "${parent[@]}" -m "$MODE $(date -u +%FT%TZ) run $GITHUB_RUN_ID")
+          g push -q "$NEWS_DATA_URL" "$commit:refs/heads/reports"
+          echo "Results kept on the data repo's reports branch."
+
+      - name: Deploy to the news Hosting site
+        if: env.MODE == 'run'
+        env:
+          SITE: ${{ vars.NEWS_HOSTING_SITE }}
+        run: |
+          if [ -z "$SITE" ] || [ "$SITE" = "$FIREBASE_PROJECT" ]; then
+            echo "NEWS_HOSTING_SITE is empty or names the default site: refusing to deploy."
+            exit 1
+          fi
+          python3 -I - <<'EOF'
+          import json, os
+          json.dump({"hosting": {"site": os.environ["SITE"], "public": "public",
+                     "headers": [{"source": "/v1/**", "headers": [
+                         {"key": "Cache-Control", "value": "public, max-age=600"}]}]}},
+                    open("firebase.json", "w"))
+          EOF
+          npx --yes firebase-tools@15.36.0 deploy --only "hosting:$SITE" \
+            --project "$FIREBASE_PROJECT" --non-interactive
+
+      # The ledger and the meter are kept even when the deploy failed: the
+      # model's verdicts and the spend are real either way.
+      - name: Save the state branch
+        if: always() && (steps.job.outputs.code == '0' || steps.job.outputs.code == '3')
+        run: |
+          set -eo pipefail
+          export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
+          g() { git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$GITHUB_WORKSPACE/state" "$@"; }
+          cd state
+          g add -A .
+          tree=$(g write-tree)
+          commit=$(GIT_AUTHOR_NAME="github-actions[bot]" \
+            GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" \
+            GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            g commit-tree "$tree" -m "state $(date -u +%FT%TZ)")
+          g push -q -f "$NEWS_DATA_URL" "$commit:refs/heads/state"
+
+      - name: Red run
+        if: steps.job.outputs.code == '3'
+        run: |
+          echo "The job wrote its files but the run is red: read the 'Run the job' log."
+          exit 1

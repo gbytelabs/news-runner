@@ -1,0 +1,42 @@
+# Second trigger of the news run (T-623), every 3 hours like it (T-880). Deployed as
+# .github/workflows/news-tick.yml in the public runner repo next to news-job.yml (DEC-156;
+# its name: news-job.yml's header; runbook news-job.md §1, §3b). REPO is the repo this runs
+# in, so it lists and dispatches that repo's news-job.yml. Source of truth:
+# scripts/news_job/workflow/news-tick.yml in the app repo; edit there first.
+#
+# GitHub delivered no schedule event to news-job.yml from 08:07 to 15:55 UTC 3 Dec. This
+# workflow shares nothing with it but the repository: at :47 of the news run's hours (UTC 00,
+# 03, ..., 21) it dispatches `run` unless a news-job run started in the last 40 minutes, so
+# an on-time :17 run skips the tick.
+# A dispatch made with GITHUB_TOKEN starts a run (GitHub's one exception, with
+# repository_dispatch). Its own schedule is GitHub's too: it adds slots, it is not a
+# guarantee. It prints counts only; the log is public.
+name: News tick
+
+on:
+  schedule:
+    - cron: "47 */3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write  # list news-job runs and dispatch one
+    steps:
+      - name: Dispatch the news run unless one started in the last 40 minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          recent=$(gh run list -R "$REPO" -w news-job.yml -L 20 --json createdAt \
+            --jq '[.[] | select((.createdAt | fromdateiso8601) > (now - 2400))] | length')
+          if [ "$recent" -gt 0 ]; then
+            echo "A news-job run started in the last 40 minutes: no dispatch."
+            exit 0
+          fi
+          gh workflow run news-job.yml -R "$REPO" --ref main -f mode=run
+          echo "Dispatched news-job.yml (mode=run)."
