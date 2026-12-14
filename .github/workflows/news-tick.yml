@@ -1,13 +1,13 @@
-# Second trigger of the news run (T-623), every 3 hours like it (T-880). Deployed as
+# Second trigger of the hourly news run (T-623). Deployed as
 # .github/workflows/news-tick.yml in the public runner repo next to news-job.yml (DEC-156;
 # its name: news-job.yml's header; runbook news-job.md §1, §3b). REPO is the repo this runs
 # in, so it lists and dispatches that repo's news-job.yml. Source of truth:
 # scripts/news_job/workflow/news-tick.yml in the app repo; edit there first.
 #
 # GitHub delivered no schedule event to news-job.yml from 08:07 to 15:55 UTC 3 Dec. This
-# workflow shares nothing with it but the repository: at :47 of the news run's hours (UTC 00,
-# 03, ..., 21) it dispatches `run` unless a news-job run started in the last 40 minutes, so
-# an on-time :17 run skips the tick.
+# workflow shares nothing with it but the repository: at :47 it dispatches `run` unless a
+# news-job run started in the last 40 minutes, so an on-time :17 run skips the tick. Every
+# 3 hours on 14 Dec like the run (T-880), hourly again (T-882).
 # A dispatch made with GITHUB_TOKEN starts a run (GitHub's one exception, with
 # repository_dispatch). Its own schedule is GitHub's too: it adds slots, it is not a
 # guarantee. It prints counts only; the log is public.
@@ -15,7 +15,7 @@ name: News tick
 
 on:
   schedule:
-    - cron: "47 */3 * * *"
+    - cron: "47 * * * *"
   workflow_dispatch:
 
 permissions: {}

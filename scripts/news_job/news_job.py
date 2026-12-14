@@ -103,9 +103,9 @@ RUN_MAX_TOKENS = 1_200_000
 # workflow's 10-minute timeout never kills a run before it saves its state.
 RUN_MODEL_SECONDS = 420
 DEFAULT_USD_CAP = 20.0
-# news-job.yml's cron "17 */3 * * *" (T-880): the scheduled runs a month the
-# meter's fixed cost is multiplied by.
-RUN_EVERY_H = 3
+# news-job.yml's cron "17 * * * *" (hourly; every 3 hours on 14 Dec, T-880, hourly
+# again T-882): the scheduled runs a month the meter's fixed cost is multiplied by.
+RUN_EVERY_H = 1
 RUNS_A_MONTH = 30 * 24 // RUN_EVERY_H
 FALL_TO_TERMS_AFTER = 3  # runs in a row in which every model call failed
 AUDIT_WAIT_MIN = 30  # how long an audit polls its batch before it leaves it pending

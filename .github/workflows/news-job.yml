@@ -1,4 +1,4 @@
-# News job every 3 hours -> the news Hosting site (ADR-011 Amendment 1, DEC-072, DEC-156).
+# Hourly news job -> the news Hosting site (ADR-011 Amendment 1, DEC-072, DEC-156).
 # Deployed as .github/workflows/news-job.yml in the PUBLIC runner repo gbytelabs/news-runner
 # (working name: change it here, in news-tick.yml's header and in runbook news-job.md §2 PUB=),
 # which holds the code and the public filter lists only (runbook §1). Source of truth:
@@ -38,10 +38,10 @@ on:
   # GitHub delivers schedule events late or not at all (T-623: none here 08:07-15:55 UTC 3 Dec;
   # metal-prices' 7 daily slots fire about once a day, hours late). news-tick.yml dispatches
   # `run` at :47 when no run started in the last 40 minutes.
-  # Every 3 hours (UTC 00, 03, ..., 21 at :17) since T-880, 14 Dec; news_job.RUN_EVERY_H
-  # follows this cron.
+  # Hourly at :17; news_job.RUN_EVERY_H follows this cron. Every 3 hours on 14 Dec (T-880),
+  # hourly again (T-882).
   schedule:
-    - cron: "17 */3 * * *"
+    - cron: "17 * * * *"
     - cron: "41 5 * * 1"  # weekly audit, Monday 05:41 UTC; news_job.py --scheduled skips it while NEWS_AI=on
   workflow_dispatch:
     inputs:
