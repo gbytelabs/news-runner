@@ -61,7 +61,8 @@ headlines are withheld, and after 24 h in the queue they are blocked (T-464).
 `dry`, `eval` and `audit` ask tier 2 at once.
 
 Exit: 0 green · 1 nothing written (bad lists, table or policy for eval) ·
-      3 state and files written, but the run is red (no feed fetched, the
+      3 state and files written, but the run is red (no feed fetched, in a
+      `run` only when the `run` before it fetched none either (DEC-237); the
       model fell to `terms` by error, the eval gate failed, or the audit left
       headlines unjudged or its batch pending).
 """
@@ -586,11 +587,17 @@ def run_feeds(a, env, now, get, sleep, client, http, page) -> int:
 
     run = {"at": iso(now), "mode": a.mode, "out": mode, "ai_off": ai_off,
            "feeds": len(rows), "fetched": fetched_ok, "queue": queue} | meter_line(judge)
+    before = next((r for r in reversed(st.meter["runs"]) if r["mode"] == "run"), {})
     st.add_run(run)
     st.save()
     red = []
     if fetched_ok == 0:
-        red.append("no feed could be fetched")
+        # Google News answers every feed with 503 for an hour now and then (DEC-237).
+        if a.mode == "run" and before.get("fetched") != 0:
+            lines.append("no feed could be fetched (first time in a row; red if the next run "
+                         "fails too)")
+        else:
+            red.append("no feed could be fetched")
     if ai_off == "error":
         red.append("the model layer fell to terms by error")
     lines += [f"mode {mode}, ai_off {ai_off}, fetched {fetched_ok}/{len(rows)}"] + money(st, run, env)
