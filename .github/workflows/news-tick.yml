@@ -15,7 +15,7 @@ name: News tick
 
 on:
   schedule:
-    - cron: "47 * * * *"
+    - cron: "47 * * * *"  # hourly at :47 UTC
   workflow_dispatch:
 
 permissions: {}
