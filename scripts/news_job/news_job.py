@@ -38,8 +38,10 @@ tokens are in meter.json on the private state branch.
 Publisher dates (T-618, publisher.py): `run` resolves each link new to the job
 to the publisher's page once (at most publisher.RUN_BUDGET a run) and reads the
 page's own published date; an item older than feed.MAX_AGE by that date is
-dropped, one more than a day off Google's is published with it. An error there
-is a log line and Google's date stays.
+dropped, one more than a day off Google's is published with it. The links of
+the search feeds go first, and `run` holds back each one without a date of its
+publisher (T-1505); a topic feed's keeps Google's date. An error there is a log
+line.
 
 The one switch (DEC-080): NEWS_AI, a variable of the public runner repo
 (its name: news-job.yml's header).
@@ -367,9 +369,16 @@ def error_lines(judge: model.Cascade | None) -> list[str]:
 
 
 # ------------------------------------------------------------------ run / dry
-def publisher_line(n: dict | str | None, dropped: int, redated: int) -> str:
+def is_search(row: dict) -> bool:
+    """A Google News search feed; the others are Google's topic feeds. Search
+    also returns archive pages Google crawled again with a new date (T-1505)."""
+    return "/search?" in row["url"]
+
+
+def publisher_line(n: dict | str | None, dropped: int, redated: int, held: int) -> str:
     """n: resolve's counts, the error that skipped it, or None (not a `run`)."""
-    applied = f"{redated} items redated, {dropped} dropped (older than {feed.MAX_AGE.days} d)"
+    applied = f"{redated} items redated, {dropped} dropped (older than {feed.MAX_AGE.days} d), " \
+        f"{held} of search feeds held (no publisher date)"
     if not isinstance(n, dict):
         return f"publisher dates: {f'skipped ({n})' if n else 'cache only'}; {applied}"
     final = ", ".join(f"{r} {n.get(r, 0)}" for r in ("date", "no_date", "page", "google"))
@@ -426,25 +435,28 @@ def run_feeds(a, env, now, get, sleep, client, http, page) -> int:
         fetched_feeds.append((row, fetched, [i for i in items if LINK_RE.match(i["link"])
                                              and from_iso(i["at"]) >= now - feed.MAX_AGE]))
 
-    # The publisher's own date (T-618): `run` resolves the links new to the
-    # job, newest first; every mode applies what is known. Never stops publishing.
+    # The publisher's own date (T-618): `run` resolves the links not checked
+    # yet, the search feeds' first (T-1505), newest first; every mode applies
+    # what is known. Never stops publishing.
     n = None
     if a.mode == "run":
-        links = [i["link"] for i in sorted((i for _, _, items in fetched_feeds for i in items),
-                                           key=lambda i: i["at"], reverse=True)]
+        links = [i["link"] for _, i in sorted(
+            ((is_search(row), i) for row, _, items in fetched_feeds for i in items),
+            key=lambda p: (p[0], p[1]["at"]), reverse=True)]
         try:
             n = publisher.resolve(st.publisher, links, now, page, sleep)
         except Exception as e:  # noqa: BLE001 - publisher dates never stop publishing
             n = type(e).__name__
-    feeds, dropped, redated = [], 0, 0
+    feeds, dropped, redated, held = [], 0, 0, 0
     for row, fetched, items in fetched_feeds:
-        items, out, moved = publisher.apply(items, st.publisher, now)
-        dropped, redated = dropped + out, redated + moved
+        items, out, moved, kept_back = publisher.apply(
+            items, st.publisher, now, hold=a.mode == "run" and is_search(row))
+        dropped, redated, held = dropped + out, redated + moved, held + kept_back
         book = books[row["lang"]]
         kept = [dict(i, lang=row["lang"], key=headline_key(i["title"], i["host"]),
                      hits=book.hits(i["title"], i["source"], i["host"])) for i in items]
         feeds.append((row, fetched, kept))
-    lines.append(publisher_line(n, dropped, redated))
+    lines.append(publisher_line(n, dropped, redated, held))
 
     # The tier-2 queue (T-464): what tier 1 sent up and tier 2 has not judged yet.
     # With NEWS_AI off no tier judges it: it is emptied and the terms decide (DEC-080).
